@@ -1,0 +1,13 @@
+build/
+reports/*.dcp
+.Xil/
+*.jou
+*.log
+usage_statistics_webtalk.*
+fw/*.elf
+fw/*.bin
+fw/*.hex
+host/__pycache__/
+data/raw/
+clockInfo.txt
+tight_setup_hold_pins.txt

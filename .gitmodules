@@ -1,0 +1,3 @@
+[submodule "third_party/mldsa-fpga"]
+	path = third_party/mldsa-fpga
+	url = https://github.com/putnik47/mldsa-fpga
