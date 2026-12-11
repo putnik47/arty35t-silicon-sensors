@@ -2,7 +2,8 @@
 //   'P' n    move the capture phase by n steps (signed, 17.9 ps each); answers "PHASE p"
 //   'S'      sweep: for each of 300 phase steps (one 5 ns period and a bit) the mean count of 256 samples;
 //            answers "SWEEP" and 300 lines "phase mean*16"
-//   'C' t    calibrate: move the phase until the mean count is near t; answers "PHASE p MEAN m*16"
+//   'C' t    calibrate: move the phase until both edges are inside the chain and the mean count is near t;
+//            answers "PHASE p MEAN m*16 EVEN e*16 ODD o*16"
 //   'T' n    trace of n words (4n samples at 200 MHz); answers "TRACE n" and 4n raw bytes
 //   'R'      raw taps of the first sample of the last trace, "RAW" + 32 hex digits (tap 127 first)
 //   'H' c a b  heater: c = group enables (bits 3:0) | always on (bit 4), window from sample a to b
@@ -12,6 +13,11 @@
 //                  ciphertext in hex, "TRACE n" and 4n raw bytes
 //   'B' n 16 bytes the same as 'A', but a dummy start: same trigger and CPU activity, the core stays idle
 //                  (reference trace; the ciphertext printed is the previous one)
+//   'Q' n u m s    trace of n words around one run of a post-quantum unit: u = 'k' Keccak-f[1600] or 'n' the
+//                  ML-DSA forward NTT, m = 0 run or 1 dummy start, s = 4-byte seed of the input (xorshift32, see
+//                  pqc_load); answers "TRACE n" and 4n raw bytes
+//   'V' u s  run the unit on the input of seed s without a trace; answers "OUT" and the output words in hex
+//            (50 state words or 256 coefficients), for the check against the Python reference
 //   'F'      AES-256 known-answer test (FIPS 197 C.3), "AES KAT PASS" or "AES KAT FAIL"
 #include "soc.h"
 
@@ -19,6 +25,23 @@
 #define TDC_TRACE  ((volatile uint32_t *)0x84010000u)
 
 #define AES(o)     REG(0x85000000u + (o))
+#define PQC(o)     REG(0x86000000u + (o))
+
+// input of the post-quantum units from a 32-bit seed: Keccak gets 50 state words, the NTT 256 coefficients
+// (each word mod q), both straight from xorshift32 (Marsaglia), seed 0 taken as 1
+static uint32_t xs;
+static uint32_t xorshift(void) { xs ^= xs << 13; xs ^= xs >> 17; xs ^= xs << 5; return xs; }
+static void pqc_load(int unit, uint32_t seed)
+{
+    xs = seed ? seed : 1;
+    if (unit == 'k') for (int i = 0; i < 50; i++)  PQC(4 * i) = xorshift();
+    else             for (int i = 0; i < 256; i++) PQC(0x400 + 4 * i) = xorshift() % 8380417u;
+}
+static void pqc_run(int unit, int dummy)
+{
+    PQC(0x1000) = (unit == 'k' ? 1u : 2u) | (dummy ? 4u : 0u);     // NTT: operation 0
+    while (PQC(0x1000) & 1) ;
+}
 
 static void aes_key(const uint8_t *k)
 {
@@ -64,6 +87,20 @@ static uint32_t mean16(uint32_t words)              // mean count of 4*words sam
     return (s * 4u) / words;                          // 16 * s / (4 * words)
 }
 
+// mean counts of the even and the odd samples (rising and falling edges of the launch FF), times 16
+static void mean_eo(uint32_t words, uint32_t *e, uint32_t *o)
+{
+    trace(words);
+    uint32_t se = 0, so = 0;
+    for (uint32_t i = 0; i < words; i++) {
+        uint32_t w = TDC_TRACE[i];
+        se += (w & 255) + ((w >> 16) & 255);
+        so += ((w >> 8) & 255) + (w >> 24);
+    }
+    *e = (se * 8u) / words;                           // 16 * se / (2 * words)
+    *o = (so * 8u) / words;
+}
+
 static void xadc_line(void)
 {
     uart_puts("XADC temp ");  putfix(xadc_temp_tenths(XADC(0)), 1);
@@ -93,14 +130,20 @@ int main(void)
                 step(1);
             }
         } else if (cmd == 'C') {
-            uint32_t t = uart_get32() * 16u;
-            uint32_t m = mean16(64);
-            // a later capture gives the edge more time: count grows with the phase
-            for (int i = 0; i < 600 && (m + 32 < t || m > t + 32); i++) {
-                step(m < t);
-                m = mean16(64);
+            // The two edges sit at different places in the chain, so the mean count of all samples can hit the
+            // target with one edge saturated (128) and the other at the start of the chain. Walk the phase up
+            // (the count grows with it, and wraps after one period) until both edges are well inside the
+            // chain (16..112 taps) and their mean is within 2 taps of the target.
+            uint32_t t = uart_get32() * 16u, e, o;
+            mean_eo(64, &e, &o);
+            for (int i = 0; i < 600; i++) {
+                uint32_t m = (e + o) / 2;
+                if (e >= 256 && e <= 1792 && o >= 256 && o <= 1792 && m + 32 >= t && m <= t + 32) break;
+                step(1);
+                mean_eo(64, &e, &o);
             }
-            uart_puts("PHASE "); putfix(phase(), 0); uart_puts(" MEAN "); putdec(m); uart_puts("\r\n");
+            uart_puts("PHASE "); putfix(phase(), 0); uart_puts(" MEAN "); putdec((e + o) / 2);
+            uart_puts(" EVEN "); putdec(e); uart_puts(" ODD "); putdec(o); uart_puts("\r\n");
         } else if (cmd == 'T') {
             uint32_t n = uart_get32();
             if (n == 0 || n > 4096) { uart_puts("ERROR: length\r\n"); continue; }
@@ -138,6 +181,33 @@ int main(void)
                 uint32_t w = TDC_TRACE[i];
                 for (int k = 0; k < 4; k++) uart_putc((char)(w >> (8 * k)));
             }
+        } else if (cmd == 'Q') {
+            uint32_t n = uart_get32();
+            int u = uart_getc_block(), m = uart_getc_block();
+            uint32_t seed = uart_get32();
+            if (n == 0 || n > 4096 || (u != 'k' && u != 'n')) { uart_puts("ERROR: arguments\r\n"); continue; }
+            pqc_load(u, seed);
+            for (volatile int i = 0; i < 200; i++) ;     // let the supply settle after the data-dependent load
+            TDC(0x14) = n;                               // arm; the unit's start triggers the trace
+            pqc_run(u, m);
+            while (TDC(0x00) & 3) ;
+            uart_puts("TRACE "); putdec(n); uart_puts("\r\n");
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t w = TDC_TRACE[i];
+                for (int k = 0; k < 4; k++) uart_putc((char)(w >> (8 * k)));
+            }
+        } else if (cmd == 'V') {
+            int u = uart_getc_block();
+            uint32_t seed = uart_get32();
+            if (u != 'k' && u != 'n') { uart_puts("ERROR: unit\r\n"); continue; }
+            pqc_load(u, seed);
+            pqc_run(u, 0);
+            uart_puts("OUT");
+            for (int i = 0; i < (u == 'k' ? 50 : 256); i++) {
+                uart_putc(' ');
+                puthex(PQC(u == 'k' ? 4 * i : 0x400 + 4 * i), 8);
+            }
+            uart_puts("\r\n");
         } else if (cmd == 'F') {
             static const uint8_t k[32] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,
                                           24,25,26,27,28,29,30,31};
