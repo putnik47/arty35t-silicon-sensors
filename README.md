@@ -23,7 +23,7 @@ the core stays idle). Bottom: their difference, the AES alone. The count drops b
 | Noise of one sample | 0.3–0.6 taps (200 MS/s, 5 ns per sample) |
 | Heater (4 × 512 toggling FFs at 200 MHz) | count 62.2 → 56.7 taps during the heater, overshoot to 63.3 after it; the XADC VCCINT reading stayed at 943–948 mV |
 | AES-256, one encryption (14 cycles at 100 MHz) | a dip of 1.2–3.3 taps for 140 ns, 500 + 500 traces |
-| TVLA fixed vs random, 2000 + 2000 traces | max \|t\| = 73.2 (threshold 4.5), 29 samples over the threshold; control random vs random: max \|t\| = 2.9 |
+| TVLA fixed vs random, two independent sets of 2000 + 2000 traces | max \|t\| = 73.2 and 101.0 (threshold 4.5), both at 115 ns; 20 samples over the threshold in both sets with the same sign; the two t curves correlate at 0.91; controls random vs random: max \|t\| = 2.9 and 2.6 |
 
 ![TDC phase sweep and heater test](data/tdc_check/tdc_check.png)
 
@@ -34,11 +34,11 @@ catches up), and overshoots when the load goes away.*
 
 ![TVLA of AES-256 with the on-chip TDC](data/aes_tvla/aes_tvla.png)
 
-*Test Vector Leakage Assessment (fixed vs random plaintext, Welch's t-test per sample): the unprotected AES
-core leaks data-dependent power during its rounds, as expected for a core without masking. The peaks after
-560 ns are most likely the CPU reading and printing the ciphertext (a fixed plaintext also gives a fixed
-ciphertext on the bus); this has not been checked separately. The TVLA standard asks for two independent
-data sets; this is one.*
+*Test Vector Leakage Assessment (fixed vs random plaintext, Welch's t-test per sample), two independent sets
+under the same key, each with its own random data and order. A sample counts as leaking only if |t| > 4.5 in
+both sets with the same sign (red crosses): 12 samples during the AES rounds (95–230 ns), as expected for a
+core without masking. The crosses after 560 ns are most likely the CPU reading and printing the ciphertext
+(a fixed plaintext also gives a fixed ciphertext on the bus); this has not been checked separately.*
 
 This repository does leakage *assessment* only: it shows that the data reaches the sensor, it does not
 recover keys.
@@ -130,7 +130,8 @@ vivado -mode batch -source build.tcl               # build/ss_top.bit, reports/
 python host/ss.py fw/base.bin X                    # program, load, print the XADC line
 python host/tdc_check.py                           # phase sweep, calibration, heater test
 python host/aes_trace.py                           # AES vs dummy traces (about 5 min)
-python host/aes_tvla.py                            # TVLA, 4000 traces (about 15 min)
+python host/aes_tvla.py                            # TVLA set 1, 4000 traces (about 15 min)
+python host/aes_tvla.py --set 2                    # TVLA set 2, the same key, own data and order
 ```
 
 The analysis scripts (`tdc_check.py`, `aes_trace.py`, `aes_tvla.py`) with `--replot` redraw the plots from the saved data, without a board.
